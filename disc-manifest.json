@@ -1,0 +1,13 @@
+{
+  "title": "GRID Autosport",
+  "title_id": "434D0851",
+  "version": "0.0.0.3",
+  "discs": {
+    "1": {
+      "media_id": "0F170E8E",
+      "executables": {
+        "default.xex": "3db01cec1c1a2b7758e33a934c8abf1795f6e9962a23c6df32e6ce8030e05132"
+      }
+    }
+  }
+}

@@ -3,10 +3,13 @@
 
 #include "gridautosport_pch.h"
 
+#include <pthread.h>
 #include <sched.h>
 #include <time.h>
 
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -220,21 +223,112 @@ thread_local uint32_t g_streamed_source = 0;
 
 }  // namespace
 
+// The threads the sound passes through, marked for the scheduler. The mixer, the output callback and the game's
+// audio engine each wait for one another, so none looks busy, and the runtime starts them without a scheduling
+// class. Once the phone is warm iOS runs such threads late or on its slow cores and sounds drop out.
+// GRIDAUTOSPORT_SOUND_THREADS=0 leaves them as they were.
+namespace {
+
+void MarkSoundThread(const char* what) {
+  thread_local bool marked = false;
+  if (marked) {
+    return;
+  }
+  marked = true;
+  // GRIDAUTOSPORT_SOUND_THREADS, for tests: 0 leaves the threads alone, slow gives them the least a
+  // thread can have, engine does that to the game's audio engine only.
+  const char* setting = std::getenv("GRIDAUTOSPORT_SOUND_THREADS");
+  char test = setting ? setting[0] : '\0';
+  if (test == 'e') test = what[0] == 'a' ? 's' : '0';
+  const int result =
+      test == '0' ? 0 : pthread_set_qos_class_self_np(test == 's' ? QOS_CLASS_BACKGROUND : QOS_CLASS_USER_INTERACTIVE, 0);
+  REXLOG_INFO("Sound thread '{}': {}", what,
+              result ? std::strerror(result) : test == '0' ? "left as it was" : test == 's' ? "slowed" : "marked user-interactive");
+}
+
+// Counts, for the log, how often a playing sound had nothing ready when its turn came: each time is a gap that can
+// be heard. "decoder": its data was there but not decoded yet; "disc": the data itself had not arrived.
+// Only the audio engine's thread comes here.
+void CountSound(bool ready, bool dry, bool has_input) {
+  static uint32_t served = 0, decoder_late = 0, disc_late = 0;
+  static Clock::time_point since = Clock::now();
+  served += ready;
+  if (dry) {
+    ++(has_input ? decoder_late : disc_late);
+  }
+  const auto now = Clock::now();
+  if (now - since >= std::chrono::seconds(10)) {
+    if (decoder_late || disc_late) {
+      REXLOG_INFO("Sound: {} blocks played, {} gaps (decoder late {}, disc late {}) in {:.1f} s", served,
+                  decoder_late + disc_late, decoder_late, disc_late, std::chrono::duration<double>(now - since).count());
+    }
+    served = decoder_late = disc_late = 0;
+    since = now;
+  }
+}
+
+// Counts, for the log, short silences between sound in what goes to the speaker (periods of 5.33 ms). XAudio2's mixer
+// runs on without the game's audio engine: when that is late, the mixer has nothing to play and sends silence.
+void CountOutput(uint8_t* base, uint32_t samples) {
+  static uint32_t silent = 0, cuts = 0, cut_periods = 0;
+  static bool heard = false;
+  static Clock::time_point since = Clock::now();
+  uint32_t any = 0;
+  for (uint32_t i = 0; i < 6 * 256 * 4; i += 4) {
+    any |= REX_LOAD_U32(samples + i) & 0x7FFFFFFF;
+  }
+  if (any == 0) {
+    ++silent;
+  } else {
+    if (heard && silent != 0 && silent <= 60) {
+      ++cuts;
+      cut_periods += silent;
+    }
+    silent = 0;
+    heard = true;
+  }
+  const auto now = Clock::now();
+  if (now - since >= std::chrono::seconds(10)) {
+    if (cuts) REXLOG_INFO("Sound: cut out {} times, {:.0f} ms in all, in the last 10 s", cuts, cut_periods * 5.333);
+    cuts = cut_periods = 0;
+    since = now;
+  }
+}
+
+// Whether the decoder still has data of this sound to work on.
+bool HasInput(uint8_t* base, uint32_t playback) {
+  return (REX_LOAD_U32(REX_LOAD_U32(playback + 8)) >> 20 & 3) != 0;
+}
+
+constexpr uint32_t kDataReady = 45, kNoDataReady = 46;  // the audio engine's own results
+
+}  // namespace
+
 // Bank sounds: counts the samples that are ready, called with the decoder locked.
 REX_EXTERN(__imp__sub_831361A0);
 REX_HOOK_RAW(sub_831361A0) {
   const uint32_t source = ctx.r3.u32;
+  MarkSoundThread("audio engine");
   AddHeldFrame(base, source, REX_LOAD_U32(source + 60), false);
   __imp__sub_831361A0(ctx, base);
+  const uint32_t result = ctx.r3.u32;
+  CountSound(result == kDataReady, result == kNoDataReady && REX_LOAD_U32(source + 24) != 0,
+             HasInput(base, REX_LOAD_U32(source + 60)));
 }
 
 // Streamed sounds: sub_831373F8 locks the decoder and then takes samples with
 // XMAPlaybackConsumeDecodedData (sub_831D41B8) directly.
 REX_EXTERN(__imp__sub_831373F8);
 REX_HOOK_RAW(sub_831373F8) {
-  g_streamed_source = ctx.r3.u32;
+  const uint32_t source = ctx.r3.u32;
+  const uint32_t buffer = ctx.r4.u32;
+  MarkSoundThread("audio engine");
+  g_streamed_source = source;
   __imp__sub_831373F8(ctx, base);
   g_streamed_source = 0;
+  const uint32_t result = REX_LOAD_U32(buffer + 40);
+  CountSound(result == kDataReady, result == kNoDataReady && REX_LOAD_U32(source + 24) != 0,
+             HasInput(base, REX_LOAD_U32(source + 92)));
 }
 
 REX_EXTERN(__imp__sub_831D41B8);
@@ -249,6 +343,21 @@ REX_HOOK_RAW(sub_831D41B8) {
     }
   }
   __imp__sub_831D41B8(ctx, base);
+}
+
+// XAudio2's mixing thread.
+REX_EXTERN(__imp__sub_831AC1F8);
+REX_HOOK_RAW(sub_831AC1F8) {
+  MarkSoundThread("mixer");
+  __imp__sub_831AC1F8(ctx, base);
+}
+
+// XAudio2's output callback, on the runtime's audio thread.
+REX_EXTERN(__imp__sub_831AFDF0);
+REX_HOOK_RAW(sub_831AFDF0) {
+  MarkSoundThread("output");
+  CountOutput(base, REX_LOAD_U32(ctx.r3.u32 + 60));
+  __imp__sub_831AFDF0(ctx, base);
 }
 
 // The system's sign-in screen, which the game opens after "You're not connected". It waits until the system

@@ -183,6 +183,10 @@ Four jump tables stand in the code right behind their jump. The translator took 
 
 The audio engine (Wwise) ends a sound once it has received as many samples as the header names, but the runtime's decoder keeps back the last part of a frame until the next arrives. The hooks add the missing frame as silence, a fix taken over from The Amazing Spider-Man, whose first loading screen never ended without it.
 
+### Sound that cuts out
+
+The game's audio engine, XAudio2's mixer and the output callback hand sound to one another on three threads. None of them looks busy, and the runtime starts them without a scheduling class, so a busy system may run them late. When the audio engine is late, the mixer has nothing to play and sends silence. `game_fixes.cpp` marks the three threads as user-interactive. The fix comes from [GRID 2](https://github.com/ibuhs/GRID2iOS), which has the same sound code and where it was measured on a Mac. The log counts the gaps that remain (`Sound: cut out`).
+
 ### Thread names
 
 The game names its threads from outside while the runtime's new thread is still storing its own first name, which can free the same string twice and end the app. `game_fixes.cpp` drops a name that arrives before the thread has reached its entry (`sub_827D1C30`). Names only serve debuggers.
